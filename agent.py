@@ -1,0 +1,332 @@
+"""Agent de studiu - versiunea 2: model AI local (Ollama) + calculator + căutare în PDF-uri.
+
+PDF-urile se pun în folderul "cursuri", lângă acest fișier.
+Trebuie instalat o dată:  py -m pip install pypdf
+
+Pornire:        python agent.py
+Alt model:      python agent.py nume-model
+
+Ideea unui agent, pe scurt (vezi funcția ruleaza_agentul):
+  1. trimitem modelului întrebarea și descrierea uneltelor;
+  2. modelul fie răspunde, fie cere o unealtă;
+  3. dacă cere o unealtă, o rulăm noi și îi trimitem rezultatul;
+  4. repetăm până când modelul răspunde.
+"""
+
+import ast
+import json
+import math
+import operator
+import re
+import sys
+import time
+import unicodedata
+import urllib.error
+import urllib.request
+from collections import Counter
+from pathlib import Path
+
+ADRESA = "http://localhost:11434/api/chat"
+MODEL = "qwen3:8b"
+FOLDER_CURSURI = Path(__file__).with_name("cursuri")
+PASI_MAXIMI = 8  # ca agentul să nu se învârtă la nesfârșit
+
+INSTRUCTIUNI = """Ești un asistent de studiu pentru un student la construcții.
+Răspunzi în română, scurt și clar. Dacă îți lipsesc date, cere-le. Nu inventa valori.
+
+Ai trei unelte:
+1. calculator - calculează o expresie matematică.
+   Funcții permise: sqrt, sin, cos, tan (în radiani), log, log10, exp, radians.
+   Zecimalele se scriu cu punct.
+   {"unealta": "calculator", "argumente": {"expresie": "(2 + 3) * 4"}}
+2. cauta_in_cursuri - caută în PDF-urile studentului (cursuri, normative).
+   Dă-i 2-6 cuvinte importante, în română.
+   {"unealta": "cauta_in_cursuri", "argumente": {"cuvinte": "grosime perete conducta oțel"}}
+3. arata_pasajul - îi arată studentului pasajul original din PDF, după numărul lui.
+   {"unealta": "arata_pasajul", "argumente": {"numar": 1}}
+
+Pentru orice calcul folosește calculatorul, nu calcula în minte.
+Pentru întrebări despre cursuri, normative, reguli sau valori tehnice, caută întâi în cursuri.
+Ca să folosești o unealtă, răspunde DOAR cu un rând JSON ca în exemple, fără alt text.
+Vei primi rezultatul în mesajul următor. Dacă nu ajunge, mai caută o dată cu alte cuvinte.
+După o căutare, alege pasajul care răspunde la întrebare și folosește arata_pasajul.
+Nu rescrie tu valorile din pasaj. Dacă niciun pasaj nu răspunde, spune că nu ai găsit informația."""
+
+
+# ---------- Unealta: calculatorul ----------
+
+OPERATII = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.Pow: operator.pow,
+    ast.USub: operator.neg,
+    ast.UAdd: operator.pos,
+}
+FUNCTII = {"sqrt": math.sqrt, "sin": math.sin, "cos": math.cos, "tan": math.tan,
+           "log": math.log, "log10": math.log10, "exp": math.exp, "radians": math.radians}
+CONSTANTE = {"pi": math.pi, "e": math.e}
+
+
+def calculator(expresie):
+    """Calculează o expresie. Nu folosim eval(), care ar putea rula orice cod."""
+    return calculeaza_nod(ast.parse(expresie.replace("^", "**"), mode="eval").body)
+
+
+def calculeaza_nod(nod):
+    if isinstance(nod, ast.Constant) and type(nod.value) in (int, float):
+        return nod.value
+    if isinstance(nod, ast.Name) and nod.id in CONSTANTE:
+        return CONSTANTE[nod.id]
+    if isinstance(nod, ast.UnaryOp) and type(nod.op) in OPERATII:
+        return OPERATII[type(nod.op)](calculeaza_nod(nod.operand))
+    if isinstance(nod, ast.BinOp) and type(nod.op) in OPERATII:
+        stanga, dreapta = calculeaza_nod(nod.left), calculeaza_nod(nod.right)
+        if isinstance(nod.op, ast.Pow):
+            stanga = float(stanga)  # numerele uriașe dau eroare, nu blochează programul
+        return OPERATII[type(nod.op)](stanga, dreapta)
+    if (isinstance(nod, ast.Call) and isinstance(nod.func, ast.Name)
+            and nod.func.id in FUNCTII and not nod.keywords):
+        return FUNCTII[nod.func.id](*[calculeaza_nod(a) for a in nod.args])
+    raise ValueError("expresie nepermisă")
+
+
+# ---------- Unealta: căutarea în PDF-uri ----------
+
+LUNGIME_FRAGMENT = 900  # caractere, cel mult
+FRAGMENTE_AFISATE = 4
+CUVINTE_IGNORATE = set("de la in din cu pe pentru si sau ce care este sunt cat cum unde un o a al ale "
+                       "se nu mai fi va vor prin sa ca cel cea mica mare trebuie".split())
+FRAGMENTE = []  # se umple la pornire, din folderul "cursuri"
+
+
+def incarca_cursurile(folder):
+    """Citește PDF-urile și le taie în fragmente care țin minte fișierul și pagina."""
+    fragmente = []
+    fisiere = sorted(folder.glob("*.pdf")) if folder.exists() else []
+    if not fisiere:
+        print(f"Nu am găsit PDF-uri în {folder}")
+        return fragmente
+    try:
+        from pypdf import PdfReader
+    except ImportError:
+        print("Ca să citesc PDF-uri, instalează: py -m pip install pypdf")
+        return fragmente
+    for fisier in fisiere:
+        print(f"Citesc {fisier.name}...", end=" ", flush=True)
+        try:
+            pagini = [pagina.extract_text() or "" for pagina in PdfReader(fisier).pages]
+        except Exception as eroare:
+            print(f"nu pot citi fișierul: {eroare}")
+            continue
+        inainte = len(fragmente)
+        for numar, text in enumerate(pagini, start=1):
+            for bucata in taie_in_fragmente(text):
+                fragmente.append({"fisier": fisier.name, "pagina": numar, "text": bucata,
+                                  "cuvinte": Counter(radacini(bucata))})
+        fara_text = len(fragmente) == inainte
+        print("nu are text (probabil e scanat)" if fara_text else f"{len(pagini)} pagini")
+    return fragmente
+
+
+def taie_in_fragmente(text):
+    """Taie pagina la punctele numerotate (5.2.1, 5.2.2...), iar bucățile prea lungi la 900 de caractere."""
+    text = re.sub(r"(\d) ,(\d)", r"\1,\2", " ".join(text.split()))  # '0 ,9' -> '0,9'
+    fragmente = []
+    for punct in re.split(r"(?<!\S)(?=\d+\.\d+(?:\.\d+)*\.? +[A-ZĂÂÎȘȚŞŢ])", text):
+        for start in range(0, len(punct), LUNGIME_FRAGMENT - 200):  # se suprapun puțin
+            bucata = punct[start:start + LUNGIME_FRAGMENT].strip()
+            if len(bucata) > 40:
+                fragmente.append(bucata)
+    return fragmente
+
+
+def simplifica(text):
+    """Litere mici, fără diacritice; scrierea veche și cea nouă devin la fel (adîncime = adâncime)."""
+    text = re.sub(r"\bî", "i", text.lower()).replace("î", "a")
+    return "".join(c for c in unicodedata.normalize("NFD", text) if unicodedata.category(c) != "Mn")
+
+
+def radacini(text):
+    """'Adîncimea conductelor' -> ['adanci', 'conduc']: potrivim și formele diferite ale cuvintelor."""
+    cuvinte = re.findall(r"\w+", simplifica(text))
+    return [c[:6] for c in cuvinte if c not in CUVINTE_IGNORATE and (len(c) > 1 or c.isdigit())]
+
+
+def cauta_in_cursuri(cuvinte):
+    """Găsește fragmentele cele mai potrivite. Cuvintele rare contează mai mult (metoda BM25)."""
+    if not FRAGMENTE:
+        return "Nu există cursuri încărcate."
+    cautate = set(radacini(cuvinte))
+    total = len(FRAGMENTE)
+    medie = sum(len(f["text"]) for f in FRAGMENTE) / total
+    raritate = {}
+    for cuvant in cautate:
+        aparitii = sum(cuvant in f["cuvinte"] for f in FRAGMENTE)
+        raritate[cuvant] = math.log(1 + (total - aparitii + 0.5) / (aparitii + 0.5))
+
+    def scor(fragment):
+        lungime = 1.2 * (0.5 + 0.5 * len(fragment["text"]) / medie)  # fragmentele scurte și clare câștigă
+        return sum(raritate[c] * fragment["cuvinte"][c] * 2.2 / (fragment["cuvinte"][c] + lungime)
+                   for c in cautate)
+
+    gasite = [f for f in sorted(FRAGMENTE, key=scor, reverse=True)[:FRAGMENTE_AFISATE] if scor(f) > 0]
+    if not gasite:
+        return "Nu am găsit nimic. Încearcă alte cuvinte."
+    return "\n\n".join(f"[{f['fisier']}, pagina PDF {f['pagina']}]\n{f['text']}" for f in gasite)
+
+
+# Funcțiile pe care le poate cere modelul (arata_pasajul e tratată direct în bucla agentului). O unealtă nouă se adaugă aici
+# și se descrie în INSTRUCTIUNI.
+UNELTE = {"calculator": calculator, "cauta_in_cursuri": cauta_in_cursuri}
+
+
+# ---------- Agentul ----------
+
+def ruleaza_agentul(mesaje, model):
+    """Bucla agentului. 'mesaje' este memoria conversației."""
+    intrebare = mesaje[-1]["content"]
+    pasaje = []  # tot ce am găsit în PDF-uri pentru întrebarea asta
+    raspunsuri_goale = 0
+    for _ in range(PASI_MAXIMI):
+        print("   [mă gândesc...]", flush=True)
+        start = time.time()
+        text = intreaba_modelul(mesaje, model)
+        print(f"   [gata în {time.time() - start:.0f} secunde]")
+        if not text:  # răspuns gol: mai încercăm o dată
+            raspunsuri_goale += 1
+            if raspunsuri_goale == 2:
+                return "Modelul a trimis de două ori un răspuns gol. Reformulează întrebarea."
+            continue
+        mesaje.append({"role": "assistant", "content": text})
+
+        cerere = gaseste_cererea(text)
+        if cerere is None:  # nu mai cere unelte, deci acesta e răspunsul final
+            if pasaje:
+                print("   [pasajele găsite în PDF]\n" + "\n\n".join(pasaje) + "\n")
+                text += "\n   [ATENȚIE: text scris de model. Verifică valorile în pasajele de mai sus.]"
+            return text
+        nume, argumente = cerere
+
+        if nume == "arata_pasajul":
+            pasaj = alege_pasajul(argumente, pasaje)
+            if pasaj:  # răspunsul vine direct din PDF, modelul nu îl poate modifica
+                return f"Am găsit în PDF:\n\n{pasaj}\n\n   [text copiat de program direct din PDF]"
+            rezultat = f"Eroare: alege un număr de la 1 la {len(pasaje)}." if pasaje else "Eroare: caută întâi."
+        elif nume == "cauta_in_cursuri" and isinstance(argumente, dict) and "cuvinte" in argumente:
+            # căutăm și după întrebarea studentului, nu doar după cuvintele alese de model
+            rezultat = ruleaza_unealta(nume, {"cuvinte": f"{argumente['cuvinte']} {intrebare}"})
+            if rezultat.startswith("["):
+                noi = [p for p in rezultat.split("\n\n") if p not in pasaje]
+                pasaje += noi
+                rezultat = "\n\n".join(f"PASAJUL {pasaje.index(p) + 1} {p}" for p in noi) or "Nimic nou."
+                rezultat += ('\n\nCare pasaj răspunde la întrebare? Răspunde DOAR cu: '
+                             '{"unealta": "arata_pasajul", "argumente": {"numar": N}}')
+        else:
+            rezultat = ruleaza_unealta(nume, argumente)
+
+        scurt = rezultat if len(rezultat) < 200 else f"{len(rezultat)} caractere"
+        print(f"   [unealtă] {nume}({argumente}) -> {scurt}")
+        mesaje.append({"role": "user", "content": f"Rezultatul uneltei {nume}: {rezultat}"})
+    return "M-am oprit: prea mulți pași fără un răspuns final."
+
+
+def alege_pasajul(argumente, pasaje):
+    try:
+        numar = int(argumente["numar"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return pasaje[numar - 1] if 1 <= numar <= len(pasaje) else None
+
+
+def gaseste_cererea(text):
+    """Caută în text un JSON de forma {"unealta": ..., "argumente": ...}."""
+    for pozitie, caracter in enumerate(text):
+        if caracter != "{":
+            continue
+        try:
+            obiect, _ = json.JSONDecoder().raw_decode(text[pozitie:])
+        except json.JSONDecodeError:
+            continue
+        if "unealta" in obiect:
+            return obiect["unealta"], obiect.get("argumente", {})
+    return None
+
+
+def ruleaza_unealta(nume, argumente):
+    """Erorile se întorc la model ca text, ca să poată încerca din nou."""
+    if nume not in UNELTE:
+        return f"Eroare: unealta '{nume}' nu există."
+    try:
+        return str(UNELTE[nume](**argumente))
+    except Exception as eroare:
+        return f"Eroare: {eroare}"
+
+
+def intreaba_modelul(mesaje, model):
+    """Trimite conversația la Ollama și afișează gândirea modelului pe măsură ce vine."""
+    corp = {
+        "model": model,
+        "messages": mesaje,
+        "stream": True,
+        "think": True,
+        # num_ctx: cât text ține minte (mai mult = mai multă memorie video)
+        # num_predict: limita unui răspuns, ca să nu gândească la nesfârșit
+        "options": {"num_ctx": 6144, "num_predict": 2000},
+    }
+    cerere = urllib.request.Request(
+        ADRESA, data=json.dumps(corp).encode("utf-8"), headers={"Content-Type": "application/json"}
+    )
+    text = ""
+    motiv = None
+    with urllib.request.urlopen(cerere, timeout=600) as raspuns:
+        for linie in raspuns:  # fiecare linie este o bucată din răspuns
+            bucata = json.loads(linie)
+            if "error" in bucata:
+                raise RuntimeError(bucata["error"])
+            parte = bucata.get("message", {})
+            print(parte.get("thinking") or "", end="", flush=True)
+            text += parte.get("content") or ""
+            motiv = bucata.get("done_reason", motiv)
+    print()
+    text = text.strip()
+    if not text:
+        print(f"   [răspuns gol; motiv: {motiv}]")
+    return text
+
+
+def main():
+    model = sys.argv[1] if len(sys.argv) > 1 else MODEL
+    FRAGMENTE.extend(incarca_cursurile(FOLDER_CURSURI))
+    istoric = []  # doar întrebările și răspunsurile, fără fragmentele lungi din PDF
+    print(f"Agent de studiu ({model}). Scrie 'iesire' ca să închizi.")
+    while True:
+        try:
+            intrebare = input("\nTu: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            break
+        if intrebare.lower() in ("iesire", "ieșire"):
+            break
+        if not intrebare:
+            continue
+        intrebarea = {"role": "user", "content": intrebare}
+        mesaje = [{"role": "system", "content": INSTRUCTIUNI}, *istoric[-6:], intrebarea]
+        try:
+            raspuns = ruleaza_agentul(mesaje, model)
+            print("Agent:", raspuns)
+            istoric += [intrebarea, {"role": "assistant", "content": raspuns}]
+        except KeyboardInterrupt:
+            print("\nAm oprit răspunsul. Poți pune altă întrebare.")
+        except urllib.error.HTTPError as eroare:
+            print("Eroare de la Ollama:", eroare.read().decode("utf-8", "replace"))
+            print(f"Dacă lipsește modelul, rulează: ollama pull {model}")
+        except RuntimeError as eroare:
+            print("Eroare de la Ollama:", eroare)
+        except OSError:
+            print("Nu pot vorbi cu Ollama. Verifică dacă aplicația Ollama este pornită.")
+    print("\nLa revedere!")
+
+
+if __name__ == "__main__":
+    main()
