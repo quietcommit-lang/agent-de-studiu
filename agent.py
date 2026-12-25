@@ -44,6 +44,8 @@ Ai trei unelte:
    {"unealta": "cauta_in_cursuri", "argumente": {"cuvinte": "grosime perete conducta oțel"}}
 3. arata_pasajul - îi arată studentului pasajul original din PDF, după numărul lui.
    {"unealta": "arata_pasajul", "argumente": {"numar": 1}}
+4. mpa_in_bar - transformă presiunea din MPa în bar.
+   {"unealta": "mpa_in_bar", "argumente": {"valoare": 0.3}}
 
 Pentru orice calcul folosește calculatorul, nu calcula în minte.
 Pentru întrebări despre cursuri, normative, reguli sau valori tehnice, caută întâi în cursuri.
@@ -179,8 +181,13 @@ def cauta_in_cursuri(cuvinte):
 
 # Funcțiile pe care le poate cere modelul (arata_pasajul e tratată direct în bucla agentului). O unealtă nouă se adaugă aici
 # și se descrie în INSTRUCTIUNI.
-UNELTE = {"calculator": calculator, "cauta_in_cursuri": cauta_in_cursuri}
+def mpa_in_bar(valoare):
+    """Transformă presiunea din MPa în bar."""
+    valoare = float(valoare)
+    return valoare * 10
 
+
+UNELTE = {"calculator": calculator, "cauta_in_cursuri": cauta_in_cursuri, "mpa_in_bar": mpa_in_bar}
 
 # ---------- Agentul ----------
 
