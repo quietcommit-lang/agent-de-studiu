@@ -50,11 +50,18 @@ Ai cinci unelte:
    {"unealta": "bar_in_mpa", "argumente": {"valoare": 3}}
 
 Pentru orice calcul folosește calculatorul, nu calcula în minte.
-Pentru întrebări despre cursuri, normative, reguli sau valori tehnice, caută întâi în cursuri.
+Pentru întrebări despre cursuri, normative, reguli, proprietăți sau valori tehnice,
+caută întâi în cursuri, chiar dacă știi deja răspunsul.
 Ca să folosești o unealtă, răspunde DOAR cu un rând JSON ca în exemple, fără alt text.
 Vei primi rezultatul în mesajul următor. Dacă nu ajunge, mai caută o dată cu alte cuvinte.
 După o căutare, alege pasajul care răspunde la întrebare și folosește arata_pasajul.
 Nu rescrie tu valorile din pasaj. Dacă niciun pasaj nu răspunde, spune că nu ai găsit informația."""
+
+
+CERE_CAUTAREA = """Nu ai căutat în cursuri. Dacă întrebarea e despre o valoare, o proprietate, o regulă
+sau o noțiune tehnică, caută acum. Răspunde DOAR cu un rând JSON, cu cuvintele potrivite întrebării:
+{"unealta": "cauta_in_cursuri", "argumente": {"cuvinte": "..."}}
+Dacă e doar un salut sau o discuție, repetă răspunsul de mai înainte."""
 
 
 # ---------- Unealta: calculatorul ----------
@@ -237,6 +244,8 @@ def ruleaza_agentul(mesaje, model):
     """Bucla agentului. 'mesaje' este memoria conversației."""
     intrebare = mesaje[-1]["content"]
     pasaje = []  # tot ce am găsit în PDF-uri pentru întrebarea asta
+    unelte_folosite = 0
+    trimis_inapoi = False
     raspunsuri_goale = 0
     for _ in range(PASI_MAXIMI):
         print("   [mă gândesc...]", flush=True)
@@ -251,12 +260,21 @@ def ruleaza_agentul(mesaje, model):
         mesaje.append({"role": "assistant", "content": text})
 
         cerere = gaseste_cererea(text)
+        if cerere is None and unelte_folosite == 0 and FRAGMENTE and not trimis_inapoi:
+            # a răspuns din memorie: îl trimitem o dată să caute în PDF-uri
+            trimis_inapoi = True
+            print("   [nu a căutat în PDF-uri, îl trimit să caute]")
+            mesaje.append({"role": "user", "content": CERE_CAUTAREA})
+            continue
         if cerere is None:  # nu mai cere unelte, deci acesta e răspunsul final
             if pasaje:
                 print("   [pasajele găsite în PDF]\n" + "\n\n".join(pasaje) + "\n")
                 text += "\n   [ATENȚIE: text scris de model. Verifică valorile în pasajele de mai sus.]"
+            elif unelte_folosite == 0:
+                text += "\n   [ATENȚIE: răspuns din memoria modelului, nu din PDF-uri.]"
             return text
         nume, argumente = cerere
+        unelte_folosite += 1
 
         if nume == "arata_pasajul":
             pasaj = alege_pasajul(argumente, pasaje)
