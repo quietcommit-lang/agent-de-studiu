@@ -47,6 +47,8 @@ Ai trei unelte:
 4. mpa_in_bar - transformă presiunea din MPa în bar.
    {"unealta": "mpa_in_bar", "argumente": {"valoare": 0.3}}
 
+5. bar_in_mpa - transformă presiunea din bar în MPa.
+   {"unealta": "bar_in_mpa", "argumente": {"valoare": 3}}
 Pentru orice calcul folosește calculatorul, nu calcula în minte.
 Pentru întrebări despre cursuri, normative, reguli sau valori tehnice, caută întâi în cursuri.
 Ca să folosești o unealtă, răspunde DOAR cu un rând JSON ca în exemple, fără alt text.
@@ -185,10 +187,13 @@ def mpa_in_bar(valoare):
     """Transformă presiunea din MPa în bar."""
     valoare = float(valoare)
     return valoare * 10
+def bar_in_mpa(valoare):
+    """Transformă presiunea din bar în MPa."""
+    valoare = float(valoare)
+    return valoare / 10
 
 
-UNELTE = {"calculator": calculator, "cauta_in_cursuri": cauta_in_cursuri, "mpa_in_bar": mpa_in_bar}
-
+UNELTE = {"calculator": calculator, "cauta_in_cursuri": cauta_in_cursuri, "mpa_in_bar": mpa_in_bar, "bar_in_mpa": bar_in_mpa}
 # ---------- Agentul ----------
 
 def ruleaza_agentul(mesaje, model):
