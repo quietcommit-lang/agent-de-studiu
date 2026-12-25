@@ -34,7 +34,7 @@ PASI_MAXIMI = 8  # ca agentul să nu se învârtă la nesfârșit
 INSTRUCTIUNI = """Ești un asistent de studiu pentru un student la construcții.
 Răspunzi în română, scurt și clar. Dacă îți lipsesc date, cere-le. Nu inventa valori.
 
-Ai trei unelte:
+Ai cinci unelte:
 1. calculator - calculează o expresie matematică.
    Funcții permise: sqrt, sin, cos, tan (în radiani), log, log10, exp, radians.
    Zecimalele se scriu cu punct.
@@ -46,9 +46,9 @@ Ai trei unelte:
    {"unealta": "arata_pasajul", "argumente": {"numar": 1}}
 4. mpa_in_bar - transformă presiunea din MPa în bar.
    {"unealta": "mpa_in_bar", "argumente": {"valoare": 0.3}}
-
 5. bar_in_mpa - transformă presiunea din bar în MPa.
    {"unealta": "bar_in_mpa", "argumente": {"valoare": 3}}
+
 Pentru orice calcul folosește calculatorul, nu calcula în minte.
 Pentru întrebări despre cursuri, normative, reguli sau valori tehnice, caută întâi în cursuri.
 Ca să folosești o unealtă, răspunde DOAR cu un rând JSON ca în exemple, fără alt text.
@@ -135,15 +135,48 @@ def incarca_cursurile(folder):
 
 
 def taie_in_fragmente(text):
-    """Taie pagina la punctele numerotate (5.2.1, 5.2.2...), iar bucățile prea lungi la 900 de caractere."""
-    text = re.sub(r"(\d) ,(\d)", r"\1,\2", " ".join(text.split()))  # '0 ,9' -> '0,9'
+    """Taie pagina la punctele numerotate (5.2.1, 5.2.2...).
+
+    Punctele lungi se taie în bucăți, iar fiecare bucată își păstrează contextul:
+    începutul punctului și titlul tabelului din care face parte.
+    """
+    text = repara_literele(" ".join(text.split()))
+    text = re.sub(r"(\d) ,(\d)", r"\1,\2", text)  # '0 ,9' -> '0,9'
     fragmente = []
     for punct in re.split(r"(?<!\S)(?=\d+\.\d+(?:\.\d+)*\.? +[A-ZĂÂÎȘȚŞŢ])", text):
-        for start in range(0, len(punct), LUNGIME_FRAGMENT - 200):  # se suprapun puțin
+        start = 0
+        while start < len(punct):
             bucata = punct[start:start + LUNGIME_FRAGMENT].strip()
+            if start > 0:
+                bucata = f"(din: {gaseste_contextul(punct, start)}) ... {bucata}"
             if len(bucata) > 40:
                 fragmente.append(bucata)
+            if start + LUNGIME_FRAGMENT >= len(punct):
+                break
+            # bucata următoare se suprapune puțin și începe la un cuvânt întreg
+            start = punct.find(" ", start + LUNGIME_FRAGMENT - 200) + 1 or len(punct)
     return fragmente
+
+
+def gaseste_contextul(punct, start):
+    """Începutul punctului + titlul ultimului tabel de dinaintea bucății."""
+    context = punct[:160].strip()
+    tabele = list(re.finditer(r"Tabelul(?:ui)? (?:\d+|[A-Z])\b", punct[:start]))
+    if tabele and tabele[-1].start() > 100:
+        titlu = tabele[-1].start()
+        context += " ... " + punct[titlu:titlu + 90].strip()
+    return context
+
+
+def repara_literele(text):
+    """Unele cuvinte din PDF amestecă litere chirilice cu latine (Таbelul). Le face pe toate latine."""
+    chirilice = str.maketrans("АВЕКМНОРСТХаеорсух", "ABEKMHOPCTXaeopcyx")
+
+    def repara(potrivire):
+        cuvant = potrivire.group()
+        return cuvant.translate(chirilice) if re.search(r"[a-zA-Z]", cuvant) else cuvant
+
+    return re.sub(r"\w+", repara, text)
 
 
 def simplifica(text):
@@ -187,6 +220,8 @@ def mpa_in_bar(valoare):
     """Transformă presiunea din MPa în bar."""
     valoare = float(valoare)
     return valoare * 10
+
+
 def bar_in_mpa(valoare):
     """Transformă presiunea din bar în MPa."""
     valoare = float(valoare)
@@ -194,6 +229,8 @@ def bar_in_mpa(valoare):
 
 
 UNELTE = {"calculator": calculator, "cauta_in_cursuri": cauta_in_cursuri, "mpa_in_bar": mpa_in_bar, "bar_in_mpa": bar_in_mpa}
+
+
 # ---------- Agentul ----------
 
 def ruleaza_agentul(mesaje, model):
