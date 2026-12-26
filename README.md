@@ -17,7 +17,11 @@ Agent: Am găsit în PDF:
 [NCM_G.05.01-2014.pdf, pagina PDF 11]
 5.2.1 Adîncimea de pozare a conductelor de gaze se va prevedea de cel puţin 0,8 m ...
 ```
+## Calculator de grinzi
 
+Scrie `grinda` la `Tu:` și răspunde la întrebări. Calculează reacțiunile, momentul maxim, profilul I, tensiunea și săgeata. Merge și fără Ollama.
+
+Tipuri de grinzi: pe două reazeme cu sarcină uniform distribuită, sau cu consolă și forță la capăt. Verifică valorile profilelor cu tabelul de la curs.
 ## Instalare (Windows)
 
 1. Instalează [Python](https://www.python.org/downloads/) și [Ollama](https://ollama.com/download).
