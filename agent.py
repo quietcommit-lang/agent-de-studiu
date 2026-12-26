@@ -1,9 +1,10 @@
-"""Agent de studiu - versiunea 2: model AI local (Ollama) + calculator + căutare în PDF-uri.
+"""Agent de studiu - versiunea 2: model AI local (Ollama) + calculator + căutare în PDF-uri + grinzi.
 
 PDF-urile se pun în folderul "cursuri", lângă acest fișier.
 Trebuie instalat o dată:  py -m pip install pypdf
 
 Pornire:        python agent.py
+Grinzi:         scrie 'grinda' la 'Tu:' (merge și fără Ollama)
 Alt model:      python agent.py nume-model
 
 Ideea unui agent, pe scurt (vezi funcția ruleaza_agentul):
@@ -34,7 +35,7 @@ PASI_MAXIMI = 8  # ca agentul să nu se învârtă la nesfârșit
 INSTRUCTIUNI = """Ești un asistent de studiu pentru un student la construcții.
 Răspunzi în română, scurt și clar. Dacă îți lipsesc date, cere-le. Nu inventa valori.
 
-Ai cinci unelte:
+Ai șase unelte:
 1. calculator - calculează o expresie matematică.
    Funcții permise: sqrt, sin, cos, tan (în radiani), log, log10, exp, radians.
    Zecimalele se scriu cu punct.
@@ -48,6 +49,11 @@ Ai cinci unelte:
    {"unealta": "mpa_in_bar", "argumente": {"valoare": 0.3}}
 5. bar_in_mpa - transformă presiunea din bar în MPa.
    {"unealta": "bar_in_mpa", "argumente": {"valoare": 3}}
+6. grinda - rezolvă o grindă de oțel (reacțiuni, Mmax, profil I, tensiune, săgeată).
+   tip 1: două reazeme cu sarcina q (dă L și q). tip 2: consolă (dă L, a și forța P).
+   L și a în m, q în kN/m, P în kN, sigma_a în MPa.
+   {"unealta": "grinda", "argumente": {"tip": 1, "L": 4, "q": 10, "sigma_a": 120}}
+   {"unealta": "grinda", "argumente": {"tip": 2, "L": 3, "a": 1, "P": 10, "sigma_a": 120}}
 
 Pentru orice calcul folosește calculatorul, nu calcula în minte.
 Pentru întrebări despre cursuri, normative, reguli, proprietăți sau valori tehnice,
@@ -238,6 +244,133 @@ def bar_in_mpa(valoare):
 UNELTE = {"calculator": calculator, "cauta_in_cursuri": cauta_in_cursuri, "mpa_in_bar": mpa_in_bar, "bar_in_mpa": bar_in_mpa}
 
 
+# ---------- Unealta: grinzi (Rezistența materialelor) ----------
+
+E = 200_000  # modulul de elasticitate al oțelului, MPa
+
+# Profile I (GOST 8239): nume, Wx în cm³, Ix în cm⁴.
+# Compară valorile cu tabelul de la curs înainte de un proiect.
+PROFILE = [
+    ("I10", 39.7, 198), ("I12", 58.4, 350), ("I14", 81.7, 572),
+    ("I16", 109, 873), ("I18", 143, 1290), ("I20", 184, 1840),
+    ("I22", 232, 2550), ("I24", 289, 3460), ("I27", 371, 5010),
+    ("I30", 472, 7080), ("I33", 597, 9840), ("I36", 743, 13380),
+    ("I40", 953, 19062), ("I45", 1231, 27696), ("I50", 1589, 39727),
+    ("I55", 2035, 55962), ("I60", 2560, 76806),
+]
+
+
+def grinda_simpla(q, L):
+    """q în kN/m, L în m. Întoarce V_A, V_B (kN) și Mmax (kN·m)."""
+    V = q * L / 2
+    return V, V, q * L**2 / 8
+
+
+def grinda_consola(P, L, a):
+    """P în kN, L = distanța A-B, a = consola, în m. V_A este în jos."""
+    M = P * a
+    V_A = M / L
+    return V_A, P + V_A, M
+
+
+def wx_necesar(M, sigma_a):
+    """M în kN·m, sigma_a în MPa. Întoarce Wx în cm³."""
+    return M * 1000 / sigma_a
+
+
+def alege_profil(wx):
+    """Primul profil cu Wx cel puțin egal cu cel cerut, sau None."""
+    for profil in PROFILE:
+        if profil[1] >= wx:
+            return profil
+    return None
+
+
+def sageata_simpla(q, L, Ix):
+    """Săgeata la mijloc, în mm."""
+    return 5 * q * (L * 1000) ** 4 / (384 * E * Ix * 10_000)
+
+
+def sageata_consola(P, L, a, Ix):
+    """Săgeata la capătul consolei, în mm."""
+    forta, l_mm, a_mm = P * 1000, L * 1000, a * 1000
+    return forta * a_mm**2 * (l_mm + a_mm) / (3 * E * Ix * 10_000)
+
+
+def nr(x, zecimale=2):
+    """Scrie numărul cu virgulă, ca în caiet."""
+    return f"{x:.{zecimale}f}".replace(".", ",")
+
+
+def citeste(intrebare):
+    """Cere un număr mai mare ca zero. Acceptă și virgula: 3,5."""
+    while True:
+        try:
+            x = float(input(intrebare).strip().replace(",", "."))
+            if 0 < x < float("inf"):
+                return x
+        except ValueError:
+            pass
+        print("  Scrie un număr mai mare ca zero, de exemplu 3 sau 3,5")
+
+
+def rezolva_grinda(tip, L, q=None, a=None, P=None, sigma_a=120):
+    """tip 1: două reazeme cu q; tip 2: consolă cu P la capăt. Întoarce rezolvarea ca text."""
+    tip = str(tip)
+    if tip not in ("1", "2"):
+        raise ValueError("tip trebuie să fie 1 sau 2")
+    date = {"L": L, "sigma_a": sigma_a, **({"q": q} if tip == "1" else {"a": a, "P": P})}
+    for nume, x in date.items():
+        if x is None or not 0 < float(x) < float("inf"):
+            raise ValueError(f"lipsește sau e greșită valoarea: {nume}")
+    L, sigma_a = float(L), float(sigma_a)
+    if tip == "1":
+        q = float(q)
+        V_A, V_B, M = grinda_simpla(q, L)
+        sens, loc = "în sus", "la mijloc"
+    else:
+        a, P = float(a), float(P)
+        V_A, V_B, M = grinda_consola(P, L, a)
+        sens, loc = "în jos", "în B, cu minus pe diagramă"
+    wx = wx_necesar(M, sigma_a)
+    linii = [f"1. V_A  = {nr(V_A)} kN ({sens})",
+             f"2. V_B  = {nr(V_B)} kN (în sus)",
+             f"3. Mmax = {nr(M)} kN·m ({loc})",
+             f"4. Wx necesar = {nr(wx)} cm³"]
+    profil = alege_profil(wx)
+    if profil is None:
+        return "\n".join(linii + ["5. Niciun profil din tabel nu ajunge."])
+    nume, w, ix = profil
+    linii += [f"5. Profil: {nume}, Wx = {nr(w, 1)} cm³",
+              f"6. Tensiunea = {nr(M * 1000 / w, 1)} MPa <= {nr(sigma_a, 1)} MPa, rezistă"]
+    if tip == "1":
+        linii.append(f"7. Săgeata la mijloc = {nr(sageata_simpla(q, L, ix))} mm")
+    else:
+        linii.append(f"7. Săgeata la capătul consolei = {nr(sageata_consola(P, L, a, ix))} mm")
+    return "\n".join(linii)
+
+
+def comanda_grinda():
+    """Întreabă datele pe rând. Merge și fără Ollama."""
+    print("1 = două reazeme, sarcină q pe toată lungimea")
+    print("2 = consolă, forță P la capăt")
+    tip = input("Alege 1 sau 2: ").strip()
+    while tip not in ("1", "2"):
+        tip = input("Scrie 1 sau 2: ").strip()
+    date = {"L": citeste("Distanța A-B, în m: ")}
+    if tip == "1":
+        date["q"] = citeste("Sarcina q, în kN/m: ")
+    else:
+        date["a"] = citeste("Lungimea consolei, în m: ")
+        date["P"] = citeste("Forța P, în kN: ")
+    date["sigma_a"] = citeste("Tensiunea admisibilă, în MPa (de ex. 120): ")
+    print("\nREZOLVARE")
+    print(rezolva_grinda(tip, **date))
+
+
+UNELTE["grinda"] = rezolva_grinda
+
+
 # ---------- Agentul ----------
 
 def ruleaza_agentul(mesaje, model):
@@ -295,6 +428,9 @@ def ruleaza_agentul(mesaje, model):
 
         scurt = rezultat if len(rezultat) < 200 else f"{len(rezultat)} caractere"
         print(f"   [unealtă] {nume}({argumente}) -> {scurt}")
+        if nume == "grinda" and not rezultat.startswith("Eroare"):
+            # rezultatul vine direct din program, modelul nu îl poate modifica
+            return f"Rezolvare (date folosite: {argumente}):\n{rezultat}"
         mesaje.append({"role": "user", "content": f"Rezultatul uneltei {nume}: {rezultat}"})
     return "M-am oprit: prea mulți pași fără un răspuns final."
 
@@ -367,7 +503,7 @@ def main():
     model = sys.argv[1] if len(sys.argv) > 1 else MODEL
     FRAGMENTE.extend(incarca_cursurile(FOLDER_CURSURI))
     istoric = []  # doar întrebările și răspunsurile, fără fragmentele lungi din PDF
-    print(f"Agent de studiu ({model}). Scrie 'iesire' ca să închizi.")
+    print(f"Agent de studiu ({model}). Scrie 'grinda' pentru grinzi sau 'iesire' ca să închizi.")
     while True:
         try:
             intrebare = input("\nTu: ").strip()
@@ -376,6 +512,12 @@ def main():
         if intrebare.lower() in ("iesire", "ieșire"):
             break
         if not intrebare:
+            continue
+        if intrebare.lower() in ("grinda", "grindă"):
+            try:
+                comanda_grinda()
+            except (EOFError, KeyboardInterrupt):
+                print("\nAm oprit calculul.")
             continue
         intrebarea = {"role": "user", "content": intrebare}
         mesaje = [{"role": "system", "content": INSTRUCTIUNI}, *istoric[-6:], intrebarea]
